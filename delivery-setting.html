@@ -26,6 +26,20 @@
             <p id="msg" class="text-center text-sm font-bold"></p>
         </div>
         <div class="bg-white rounded-3xl shadow-sm p-5 space-y-3">
+            <h2 class="font-bold text-slate-700">🛒 ছোট অর্ডারে বাড়তি চার্জ</h2>
+            <p class="text-xs text-slate-500 leading-relaxed">
+                হোম ডেলিভারিতে পণ্যের দাম এই সীমার কম হলে ডেলিভারি চার্জের সাথে বাড়তি চার্জ যোগ হবে। কাস্টমারকে দেখানো হবে আর কত টাকার পণ্য নিলে বাড়তি চার্জ লাগবে না। দুটো ঘর ০ বা খালি রাখলে এটা বন্ধ থাকবে।
+            </p>
+            <div class="flex gap-2">
+                <div class="flex-1"><label class="text-[10px] text-slate-400">ন্যূনতম অর্ডার (৳)</label>
+                    <input id="small-limit" type="number" min="0" step="any" class="w-full p-2.5 border rounded-xl"></div>
+                <div class="flex-1"><label class="text-[10px] text-slate-400">বাড়তি চার্জ (৳)</label>
+                    <input id="small-fee" type="number" min="0" step="any" class="w-full p-2.5 border rounded-xl"></div>
+            </div>
+            <button id="save-small" type="button" class="w-full bg-green-600 text-white py-3 rounded-xl font-bold active:scale-95 transition disabled:opacity-60">সেভ করুন</button>
+            <p id="small-msg" class="text-center text-sm font-bold"></p>
+        </div>
+        <div class="bg-white rounded-3xl shadow-sm p-5 space-y-3">
             <h2 class="font-bold text-slate-700">📦 পণ্য নেওয়ার স্থান (ডেলিভারি ম্যান দেখবে)</h2>
             <input id="shop-name" maxlength="80" placeholder="দোকান/গুদামের নাম" class="w-full p-3 border rounded-xl">
             <textarea id="shop-address" rows="2" maxlength="250" placeholder="ঠিকানা (কোথা থেকে পণ্য রিসিভ করবে)" class="w-full p-3 border rounded-xl"></textarea>
@@ -65,6 +79,10 @@
         try {
             const s = await getDoc(ref);
             const rules = s.exists() && Array.isArray(s.data().rules) ? s.data().rules : [];
+            if (s.exists()) {
+                $("small-limit").value = s.data().smallOrderLimit || "";
+                $("small-fee").value = s.data().smallOrderFee || "";
+            }
             if (rules.length) rules.forEach(r => addRow(r.maxW, r.charge));
             else { addRow(2, 30); addRow(5, 50); addRow(10, 80); }
         } catch (e) {
@@ -74,6 +92,21 @@
         }
 
         $("add-row").onclick = () => addRow();
+
+        $("save-small").onclick = async () => {
+            const m = $("small-msg");
+            const setM = (t, ok) => { m.textContent = t; m.className = "text-center text-sm font-bold " + (ok ? "text-green-600" : "text-red-600"); };
+            const limit = Number($("small-limit").value) || 0;
+            const fee = Number($("small-fee").value) || 0;
+            if (limit < 0 || fee < 0) return setM("ঋণাত্মক সংখ্যা দেওয়া যাবে না");
+            const b = $("save-small");
+            b.disabled = true;
+            try {
+                await setDoc(ref, { smallOrderLimit: limit, smallOrderFee: fee, updatedAt: serverTimestamp() }, { merge: true });
+                setM(limit > 0 && fee > 0 ? "সেভ হয়েছে!" : "সেভ হয়েছে (এখন বন্ধ আছে)", true);
+            } catch (e) { console.error(e); setM("সেভ হয়নি: " + (e.code || e.message)); }
+            finally { b.disabled = false; }
+        };
 
         // ---------- পণ্য নেওয়ার স্থান ----------
         const shopRef = doc(db, "settings", "shop");
@@ -123,7 +156,7 @@
             const btn = $("save");
             btn.disabled = true;
             try {
-                await setDoc(ref, { rules: clean, updatedAt: serverTimestamp() });
+                await setDoc(ref, { rules: clean, updatedAt: serverTimestamp() }, { merge: true });
                 setMsg("সেভ হয়েছে!", true);
             } catch (e) {
                 console.error(e);
