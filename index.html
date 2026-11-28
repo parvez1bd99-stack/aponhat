@@ -140,6 +140,7 @@
                 <div class="bg-slate-50 rounded-xl p-3 text-sm space-y-1">
                     <div class="flex justify-between"><span>পণ্যের দাম</span><b id="t-sub"></b></div>
                     <div class="flex justify-between"><span>ডেলিভারি চার্জ (<span id="t-weight"></span> কেজি)</span><b id="t-del"></b></div>
+                    <p id="t-hint" class="hidden"></p>
                     <div class="flex justify-between text-green-700 text-base border-t pt-1"><span>মোট (ক্যাশ অন ডেলিভারি)</span><b id="t-total"></b></div>
                 </div>
                 <button id="submit-order" class="w-full bg-green-600 text-white py-4 rounded-2xl text-lg font-bold active:scale-95 transition disabled:opacity-60">অর্ডার কনফার্ম করুন</button>
@@ -216,6 +217,7 @@
 
         let products = [];            // সব পণ্য
         let rules = [];               // ডেলিভারি চার্জের নিয়ম
+        let smallLimit = 0, smallFee = 0; // ছোট অর্ডারের সীমা ও বাড়তি চার্জ
         let method = "home";          // home | shop
         let profile = null;           // লগইন করা ইউজারের প্রোফাইল
         let activeCat = "সব";
@@ -255,7 +257,7 @@
         // পণ্যের তালিকা ও ডেলিভারি রুল CACHE_MINUTES মিনিট ব্রাউজারে থাকবে,
         // এর মধ্যে রিলোড দিলে ডাটাবেজ থেকে কোনো রিড হবে না।
         const CACHE_MINUTES = 5;
-        const CACHE_DB = "aponhat_cache", CACHE_STORE = "kv", CACHE_KEY = "shop_data_v1";
+        const CACHE_DB = "aponhat_cache", CACHE_STORE = "kv", CACHE_KEY = "shop_data_v2";
 
         function openCacheDB() {
             return new Promise((resolve, reject) => {
@@ -294,7 +296,12 @@
                 ? sSnap.data().rules.map(r => ({ maxW: Number(r.maxW), charge: Number(r.charge) }))
                     .filter(r => !isNaN(r.maxW) && !isNaN(r.charge)).sort((a, b) => a.maxW - b.maxW)
                 : [];
-            return { products: prods, rules: rls };
+            const sd = sSnap.exists() ? sSnap.data() : {};
+            return {
+                products: prods, rules: rls,
+                smallLimit: Math.max(0, Number(sd.smallOrderLimit) || 0),
+                smallFee: Math.max(0, Number(sd.smallOrderFee) || 0)
+            };
         }
 
         async function loadAll() {
@@ -317,6 +324,8 @@
                 }
                 products = data.products;
                 rules = data.rules || [];
+                smallLimit = data.smallLimit || 0;
+                smallFee = data.smallFee || 0;
                 // ব্যাগ ঠিক করা: নেই এমন পণ্য বাদ, স্টকের বেশি হলে কমানো
                 for (const [id, q] of cart) {
                     const p = products.find(x => x.id === id);
@@ -440,7 +449,14 @@
                 const r = rules.find(x => weight <= x.maxW) || rules[rules.length - 1];
                 charge = r.charge;
             }
-            return { items, subtotal, weight: Math.round(weight * 100) / 100, charge, total: subtotal + charge };
+            // ছোট অর্ডারে বাড়তি চার্জ (শুধু হোম ডেলিভারিতে)
+            let extra = 0, need = 0;
+            if (items.length && method === "home" && smallLimit > 0 && smallFee > 0 && subtotal < smallLimit) {
+                extra = smallFee;
+                need = smallLimit - subtotal;
+                charge += extra;
+            }
+            return { items, subtotal, weight: Math.round(weight * 100) / 100, charge, extra, need, total: subtotal + charge };
         }
 
         function renderBar() {
@@ -477,6 +493,20 @@
             $("t-weight").textContent = c.weight.toLocaleString("bn-BD");
             $("t-del").textContent = method === "shop" ? "০ (শপ পিকআপ)" : taka(c.charge);
             $("t-total").textContent = taka(c.total);
+
+            const hint = $("t-hint");
+            if (method === "home" && smallLimit > 0 && smallFee > 0) {
+                hint.classList.remove("hidden");
+                if (c.extra > 0) {
+                    hint.className = "text-sm font-bold rounded-xl p-2.5 bg-amber-50 text-amber-700";
+                    hint.textContent = `⚠️ ডেলিভারি চার্জের মধ্যে ছোট অর্ডারের বাড়তি ${taka(c.extra)} আছে। আর ${taka(c.need)} টাকার পণ্য যোগ করলে (মোট ${taka(smallLimit)}) এই বাড়তি চার্জ লাগবে না।`;
+                } else {
+                    hint.className = "text-sm font-bold rounded-xl p-2.5 bg-green-50 text-green-700";
+                    hint.textContent = `✅ ${taka(smallLimit)} বা তার বেশি অর্ডার, তাই বাড়তি চার্জ নেই।`;
+                }
+            } else {
+                hint.classList.add("hidden");
+            }
         }
 
         function changeQty(id, d) {
