@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>পণ্য জরিপ রিপোর্ট | আপন হাট</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;600;700&display=swap">
+    <style>body { font-family: 'Hind Siliguri', sans-serif; }</style>
+</head>
+<body style="display:none" class="bg-slate-100 min-h-screen pb-10">
+    <header class="bg-green-700 text-white sticky top-0 z-20 shadow">
+        <div class="p-4 flex items-center gap-3">
+            <a href="owner-dashboard.html" class="text-xl">←</a>
+            <h1 class="font-bold text-lg flex-1">পণ্য জরিপ রিপোর্ট</h1>
+            <button id="refresh" class="text-xs bg-white/20 px-3 py-2 rounded-xl font-bold">🔄 রিফ্রেশ</button>
+        </div>
+    </header>
+
+    <main class="max-w-2xl mx-auto p-3 space-y-4">
+        <!-- নতুন জরিপ পণ্য -->
+        <section class="bg-white rounded-2xl shadow-sm p-4">
+            <button id="toggle-new" class="w-full text-left font-bold text-slate-700">➕ নতুন জরিপ পণ্য যোগ করুন</button>
+            <form id="new-form" class="hidden space-y-3 mt-3">
+                <input id="n-name" required maxlength="100" placeholder="পণ্যের নাম" class="w-full p-3 border rounded-xl">
+                <div>
+                    <label class="text-xs font-bold text-blue-600">ছবি (১টি)</label>
+                    <input id="n-file" type="file" accept="image/*" class="w-full text-sm mt-1">
+                </div>
+                <div class="grid grid-cols-2 gap-3">
+                    <div><label class="text-xs font-bold text-slate-500">সম্ভাব্য বিক্রয়মূল্য (৳)</label>
+                        <input id="n-price" type="number" min="0" step="any" required class="w-full p-3 border rounded-xl"></div>
+                    <div><label class="text-xs font-bold text-slate-500">জরিপ চলবে (দিন)</label>
+                        <input id="n-days" type="number" min="1" step="1" value="7" required class="w-full p-3 border rounded-xl"></div>
+                    <div><label class="text-xs font-bold text-slate-500">চাহিদার সীমা (%)</label>
+                        <input id="n-threshold" type="number" min="1" max="100" value="90" required class="w-full p-3 border rounded-xl"></div>
+                    <div><label class="text-xs font-bold text-slate-500">ন্যূনতম ভিজিটর</label>
+                        <input id="n-minviews" type="number" min="1" step="1" value="30" required class="w-full p-3 border rounded-xl"></div>
+                </div>
+                <textarea id="n-desc" rows="2" maxlength="1000" placeholder="বিবরণ" class="w-full p-3 border rounded-xl"></textarea>
+                <button id="n-save" type="submit" class="w-full bg-green-600 text-white py-3 rounded-xl font-bold disabled:opacity-60">জরিপ শুরু করুন</button>
+                <p id="n-msg" class="text-center text-sm font-bold text-red-600"></p>
+            </form>
+        </section>
+
+        <div id="state" class="text-center text-slate-400 py-10">লোড হচ্ছে...</div>
+
+        <section>
+            <h2 class="font-bold text-slate-700 mb-2">চলমান জরিপ</h2>
+            <div id="active" class="space-y-3"></div>
+        </section>
+
+        <section>
+            <h2 class="font-bold text-slate-700 mb-2">শেষ হওয়া জরিপ</h2>
+            <div id="ended" class="space-y-3"></div>
+        </section>
+    </main>
+
+    <script type="module">
+        import { db } from "./firebase-config.js";
+        import { requireRole } from "./auth-guard.js";
+        import { compressImage } from "./image-utils.js";
+        import { collection, doc, query, where, getDocs, addDoc, updateDoc, deleteDoc,
+                 writeBatch, serverTimestamp, Timestamp, getCountFromServer,
+                 getAggregateFromServer, sum }
+            from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
+
+        await requireRole(['owner']);
+
+        const $ = (id) => document.getElementById(id);
+        const bn = (n) => Number(n || 0).toLocaleString("bn-BD");
+        const pct = (a, b) => b ? Math.round((a / b) * 1000) / 10 : 0;
+        const pctText = (v) => bn(v) + "%";
+        const taka = (n) => "৳" + bn(n);
+        const PLACEHOLDER = "data:image/svg+xml;utf8," + encodeURIComponent(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" fill="#e2e8f0"/></svg>');
+
+        function h(tag, props = {}, ...kids) {
+            const e = document.createElement(tag);
+            for (const [k, v] of Object.entries(props)) {
+                if (k === "class") e.className = v;
+                else if (k === "text") e.textContent = v;
+                else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+                else if (v !== undefined && v !== null) e.setAttribute(k, v);
+            }
+            for (const kid of kids.flat()) if (kid != null) e.append(kid);
+            return e;
+        }
+
+        // ---------- পরিসংখ্যান (ইউনিক ব্যক্তি অনুযায়ী) ----------
+        async function stats(productId) {
+            const base = collection(db, "product_interest");
+            const q = (...c) => query(base, where("productId", "==", productId), ...c);
+            const [viewers, interest, order, clicks] = await Promise.all([
+                getCountFromServer(q(where("viewed", "==", true))),
+                getCountFromServer(q(where("interested", "==", true))),
+                getCountFromServer(q(where("orderIntent", "==", true))),
+                getAggregateFromServer(q(), { total: sum("clicks") })
+            ]);
+            return {
+                viewers: viewers.data().count,      // ইউনিক ভিজিটর (জরিপ দেখেছে)
+                interest: interest.data().count,    // ইউনিক আগ্রহী
+                order: order.data().count,          // ইউনিক অর্ডার ইচ্ছা
+                clicks: clicks.data().total || 0    // মোট ক্লিক
+            };
+        }
+
+        // ---------- সিদ্ধান্ত ----------
+        function verdict(p, s, ended) {
+            const minViews = p.surveyMinViewers ?? 30;
+            const limit = p.surveyThreshold ?? 90;
+            const prefix = ended ? "" : "অস্থায়ী: ";
+            if (s.viewers < minViews) {
+                return { text: prefix + `তথ্য অপর্যাপ্ত (আরও ${bn(minViews - s.viewers)} জন ভিজিটর দরকার)`,
+                         cls: "bg-slate-100 text-slate-600" };
+            }
+            const rate = pct(s.interest, s.viewers);
+            if (rate >= limit) {
+                return { text: prefix + `✅ চাহিদা ভালো (${pctText(rate)}, সীমা ${bn(limit)}%)`,
+                         cls: "bg-green-100 text-green-700" };
+            }
+            return { text: prefix + `❌ চাহিদা কম (${pctText(rate)}, সীমা ${bn(limit)}%)`,
+                     cls: "bg-red-100 text-red-600" };
+        }
+
+        // ---------- কার্ড ----------
+        function bar(label, value, color) {
+            return h("div", { class: "space-y-1" },
+                h("div", { class: "flex justify-between text-xs" },
+                    h("span", { text: label }), h("b", { text: pctText(value) })),
+                h("div", { class: "h-2 bg-slate-100 rounded-full overflow-hidden" },
+                    h("div", { class: `h-2 ${color} rounded-full`, style: `width:${Math.min(100, value)}%` })));
+        }
+
+        function statBox(label, value, color) {
+            return h("div", { class: "bg-slate-50 rounded-xl p-2 text-center" },
+                h("p", { class: `font-black text-lg ${color}`, text: bn(value) }),
+                h("p", { class: "text-[10px] text-slate-500", text: label }));
+        }
+
+        function card(p, s, ended) {
+            const v = verdict(p, s, ended);
+            const endText = p.surveyEndsAt ? p.surveyEndsAt.toDate().toLocaleDateString("bn-BD") : "—";
+            const limit = p.surveyThreshold ?? 90;
+
+            const stockForm = h("div", { class: "hidden space-y-2 mt-3 bg-slate-50 p-3 rounded-xl" },
+                h("input", { id: `cat-${p.id}`, placeholder: "ক্যাটাগরি", value: "অন্যান্য", class: "w-full p-2.5 border rounded-lg text-sm" }),
+                h("div", { class: "grid grid-cols-3 gap-2" },
+                    h("input", { id: `qty-${p.id}`, type: "number", min: "0", step: "1", placeholder: "স্টক", class: "p-2.5 border rounded-lg text-sm" }),
+                    h("input", { id: `buy-${p.id}`, type: "number", min: "0", step: "any", placeholder: "ক্রয়মূল্য", class: "p-2.5 border rounded-lg text-sm" }),
+                    h("input", { id: `sell-${p.id}`, type: "number", min: "0", step: "any", value: p.sellPrice, placeholder: "বিক্রয়মূল্য", class: "p-2.5 border rounded-lg text-sm" })),
+                h("button", { class: "w-full bg-green-600 text-white py-2.5 rounded-lg font-bold text-sm",
+                    text: "স্টকে এনে ওয়েবসাইটে চালু করুন",
+                    onclick: () => moveToStock(p, $(`cat-${p.id}`).value.trim() || "অন্যান্য", $(`qty-${p.id}`).value, $(`buy-${p.id}`).value, $(`sell-${p.id}`).value) }));
+
+            const actions = h("div", { class: "flex gap-2 mt-3 flex-wrap" },
+                !ended ? h("button", { class: "flex-1 bg-orange-100 text-orange-700 py-2 rounded-lg font-bold text-sm", text: "জরিপ বন্ধ করুন",
+                    onclick: () => closeSurvey(p) }) : null,
+                h("button", { class: "flex-1 bg-green-600 text-white py-2 rounded-lg font-bold text-sm", text: "📦 স্টকে আনুন",
+                    onclick: () => stockForm.classList.toggle("hidden") }),
+                h("button", { class: "bg-red-50 text-red-600 px-3 py-2 rounded-lg font-bold text-sm", text: "মুছুন",
+                    onclick: () => removeSurvey(p) }));
+
+            return h("div", { class: "bg-white rounded-2xl shadow-sm p-4" },
+                h("div", { class: "flex gap-3" },
+                    h("img", { src: p.images[0] || PLACEHOLDER, alt: p.name, class: "w-20 h-20 rounded-xl object-cover bg-slate-100 shrink-0" }),
+                    h("div", { class: "min-w-0" },
+                        h("p", { class: "font-bold text-slate-800 truncate", text: p.name }),
+                        h("p", { class: "text-xs text-slate-500", text: `সম্ভাব্য দাম ${taka(p.sellPrice)} • শেষ: ${endText}` }),
+                        h("span", { class: `inline-block mt-1 text-xs font-bold px-2 py-0.5 rounded-full ${v.cls}`, text: v.text }))),
+                h("div", { class: "grid grid-cols-4 gap-2 mt-3" },
+                    statBox("ভিজিটর", s.viewers, "text-slate-700"),
+                    statBox("ইউনিক আগ্রহী", s.interest, "text-blue-600"),
+                    statBox("অর্ডার ইচ্ছা", s.order, "text-green-600"),
+                    statBox("মোট ক্লিক", s.clicks, "text-orange-500")),
+                h("div", { class: "space-y-2 mt-3" },
+                    bar(`আগ্রহ (ভিজিটরের তুলনায়), সীমা ${bn(limit)}%`, pct(s.interest, s.viewers), "bg-blue-500"),
+                    bar("অর্ডার ইচ্ছা (ভিজিটরের তুলনায়)", pct(s.order, s.viewers), "bg-green-500"),
+                    bar("অর্ডার ইচ্ছা (আগ্রহীদের মধ্যে)", pct(s.order, s.interest), "bg-purple-500")),
+                actions,
+                stockForm);
+        }
+
+        // ---------- অ্যাকশন ----------
+        async function createSurvey(e) {
+            e.preventDefault();
+            const msg = $("n-msg"), btn = $("n-save");
+            const name = $("n-name").value.trim();
+            const price = Number($("n-price").value);
+            const days = Math.floor(Number($("n-days").value));
+            const threshold = Number($("n-threshold").value);
+            const minViewers = Math.floor(Number($("n-minviews").value));
+            const file = $("n-file").files[0];
+
+            if (!name) return (msg.textContent = "পণ্যের নাম দিন");
+            if (!(price >= 0)) return (msg.textContent = "সঠিক দাম দিন");
+            if (!(days >= 1)) return (msg.textContent = "কমপক্ষে ১ দিন দিন");
+            if (!(threshold >= 1 && threshold <= 100)) return (msg.textContent = "সীমা ১ থেকে ১০০ এর মধ্যে দিন");
+            if (!(minViewers >= 1)) return (msg.textContent = "ন্যূনতম ভিজিটর ১ বা বেশি দিন");
+
+            btn.disabled = true; btn.textContent = "সংরক্ষণ হচ্ছে...";
+            msg.textContent = "";
+            try {
+                const images = [];
+                if (file) images.push(await compressImage(file));
+                const endsAt = Timestamp.fromDate(new Date(Date.now() + days * 86400000));
+                await addDoc(collection(db, "products"), {
+                    name, category: "জরিপ", images,
+                    sellPrice: price, regularPrice: 0, weight: 0, stock: 0,
+                    description: $("n-desc").value.trim(),
+                    isSurvey: true,
+                    surveyEndsAt: endsAt,
+                    surveyThreshold: threshold,
+                    surveyMinViewers: minViewers,
+                    createdAt: serverTimestamp()
+                });
+                $("new-form").reset();
+                $("n-days").value = 7; $("n-threshold").value = 90; $("n-minviews").value = 30;
+                $("new-form").classList.add("hidden");
+                await load();
+            } catch (err) {
+                console.error(err);
+                msg.textContent = "সংরক্ষণ হয়নি: " + (err.code || err.message);
+            } finally {
+                btn.disabled = false; btn.textContent = "জরিপ শুরু করুন";
+            }
+        }
+
+        async function closeSurvey(p) {
+            if (!confirm(`"${p.name}" জরিপ এখনই বন্ধ করবেন?`)) return;
+            await updateDoc(doc(db, "products", p.id), { surveyEndsAt: Timestamp.now() });
+            await load();
+        }
+
+        async function removeSurvey(p) {
+            if (!confirm(`"${p.name}" জরিপ মুছে ফেলবেন? এটি ফেরত আনা যাবে না।`)) return;
+            await deleteDoc(doc(db, "products", p.id));
+            await load();
+        }
+
+        async function moveToStock(p, category, qtyRaw, buyRaw, sellRaw) {
+            const qty = Number(qtyRaw), buy = Number(buyRaw), sell = Number(sellRaw);
+            if (!Number.isInteger(qty) || qty < 0) return alert("স্টক পূর্ণ সংখ্যা হতে হবে");
+            if (!(buy >= 0) || buyRaw === "") return alert("ক্রয়মূল্য দিন");
+            if (!(sell >= 0) || sellRaw === "") return alert("বিক্রয়মূল্য দিন");
+            if (!confirm(`"${p.name}" স্টকে এনে ওয়েবসাইটে চালু করবেন? (স্টক: ${bn(qty)})`)) return;
+
+            const batch = writeBatch(db);
+            batch.update(doc(db, "products", p.id), {
+                isSurvey: false, category, stock: qty, sellPrice: sell
+            });
+            batch.set(doc(db, "product_costs", p.id), { buyPrice: buy });
+            await batch.commit();
+            await load();
+        }
+
+        // ---------- লোড ----------
+        async function load() {
+            $("state").textContent = "লোড হচ্ছে...";
+            $("active").innerHTML = ""; $("ended").innerHTML = "";
+            try {
+                const snap = await getDocs(query(collection(db, "products"), where("isSurvey", "==", true)));
+                const items = snap.docs.map(d => {
+                    const x = d.data();
+                    return {
+                        id: d.id, ...x,
+                        images: Array.isArray(x.images) ? x.images : [],
+                        surveyThreshold: Number(x.surveyThreshold) || 90,
+                        surveyMinViewers: Number(x.surveyMinViewers) || 30,
+                        endMs: x.surveyEndsAt?.toMillis?.() ?? 0
+                    };
+                });
+                const rows = await Promise.all(items.map(async p => ({ p, s: await stats(p.id) })));
+
+                let activeCount = 0, endedCount = 0;
+                rows.sort((a, b) => b.p.endMs - a.p.endMs).forEach(({ p, s }) => {
+                    const isActive = p.endMs > Date.now();
+                    if (isActive) { activeCount++; $("active").append(card(p, s, false)); }
+                    else { endedCount++; $("ended").append(card(p, s, true)); }
+                });
+                if (!activeCount) $("active").append(h("p", { class: "text-sm text-slate-400", text: "কোনো চলমান জরিপ নেই।" }));
+                if (!endedCount) $("ended").append(h("p", { class: "text-sm text-slate-400", text: "কোনো শেষ জরিপ নেই।" }));
+                $("state").textContent = items.length ? "" : "এখনো কোনো জরিপ পণ্য তৈরি করা হয়নি।";
+            } catch (e) {
+                console.error(e);
+                $("state").textContent = "লোড হয়নি: " + (e.code || e.message);
+            }
+        }
+
+        $("toggle-new").onclick = () => $("new-form").classList.toggle("hidden");
+        $("new-form").addEventListener("submit", createSurvey);
+        $("refresh").onclick = load;
+
+        document.body.style.display = "block";
+        load();
+    </script>
+</body>
+</html>
