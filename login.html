@@ -16,8 +16,20 @@
         <form id="login-form" class="space-y-4">
             <input id="email" type="email" required autocomplete="username" placeholder="ইমেইল"
                 class="w-full p-3 border rounded-xl outline-none focus:border-green-600">
-            <input id="password" type="password" required autocomplete="current-password" placeholder="পাসওয়ার্ড"
-                class="w-full p-3 border rounded-xl outline-none focus:border-green-600">
+            <div class="relative">
+                <input id="password" type="password" required autocomplete="current-password" placeholder="পাসওয়ার্ড"
+                    class="w-full p-3 pr-12 border rounded-xl outline-none focus:border-green-600">
+                <button type="button" id="toggle-pass" aria-label="পাসওয়ার্ড দেখান" aria-pressed="false"
+                    class="absolute inset-y-0 right-0 w-12 flex items-center justify-center text-slate-500 hover:text-green-700 rounded-r-xl">
+                    <svg id="eye-open" xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>
+                    </svg>
+                    <svg id="eye-off" xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="hidden">
+                        <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/>
+                        <line x1="1" y1="1" x2="23" y2="23"/>
+                    </svg>
+                </button>
+            </div>
             <p id="msg" class="text-sm text-red-600 text-center min-h-[1.25rem]"></p>
             <button id="login-btn" type="submit"
                 class="w-full bg-green-600 text-white py-3 rounded-xl font-bold active:scale-95 transition disabled:opacity-60">
@@ -50,6 +62,21 @@
         // আগে থেকেই লগইন থাকলে সরাসরি নিজের পেজে পাঠাবে
         onAuthStateChanged(auth, (user) => {
             if (user && !busy) goHome(user).catch(() => {});
+        });
+
+        // পাসওয়ার্ড দেখা / লুকানো
+        const passInput = document.getElementById('password');
+        const toggleBtn = document.getElementById('toggle-pass');
+        const eyeOpen = document.getElementById('eye-open');
+        const eyeOff = document.getElementById('eye-off');
+        toggleBtn.addEventListener('click', () => {
+            const showing = passInput.type === 'text';
+            passInput.type = showing ? 'password' : 'text';
+            eyeOpen.classList.toggle('hidden', !showing);
+            eyeOff.classList.toggle('hidden', showing);
+            toggleBtn.setAttribute('aria-pressed', String(!showing));
+            toggleBtn.setAttribute('aria-label', showing ? 'পাসওয়ার্ড দেখান' : 'পাসওয়ার্ড লুকান');
+            passInput.focus();
         });
 
         form.addEventListener('submit', async (e) => {

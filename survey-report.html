@@ -37,6 +37,7 @@
                     <div><label class="text-xs font-bold text-slate-500">ন্যূনতম ভিজিটর</label>
                         <input id="n-minviews" type="number" min="1" step="1" value="30" required class="w-full p-3 border rounded-xl"></div>
                 </div>
+                <input id="n-message" maxlength="200" placeholder="গ্রাহককে বার্তা (যেমন: নতুন এসেছে, আপনার কি এটি দরকার?)" class="w-full p-3 border rounded-xl">
                 <textarea id="n-desc" rows="2" maxlength="1000" placeholder="বিবরণ" class="w-full p-3 border rounded-xl"></textarea>
                 <button id="n-save" type="submit" class="w-full bg-green-600 text-white py-3 rounded-xl font-bold disabled:opacity-60">জরিপ শুরু করুন</button>
                 <p id="n-msg" class="text-center text-sm font-bold text-red-600"></p>
@@ -140,6 +141,8 @@
 
         function card(p, s, ended) {
             const v = verdict(p, s, ended);
+            const answered = (s.needHigh || 0) + (s.needMedium || 0) + (s.needNone || 0);
+            const needYes = (s.needHigh || 0) + (s.needMedium || 0);
             const endText = p.surveyEndsAt ? p.surveyEndsAt.toDate().toLocaleDateString("bn-BD") : "—";
             const limit = p.surveyThreshold ?? 90;
 
@@ -176,7 +179,8 @@
                 h("div", { class: "space-y-2 mt-3" },
                     bar(`আগ্রহ (ভিজিটরের তুলনায়), সীমা ${bn(limit)}%`, pct(s.interest, s.viewers), "bg-blue-500"),
                     bar("অর্ডার ইচ্ছা (ভিজিটরের তুলনায়)", pct(s.order, s.viewers), "bg-green-500"),
-                    bar("অর্ডার ইচ্ছা (আগ্রহীদের মধ্যে)", pct(s.order, s.interest), "bg-purple-500")),
+                    bar("অর্ডার ইচ্ছা (আগ্রহীদের মধ্যে)", pct(s.order, s.interest), "bg-purple-500"),
+                    bar(`প্রয়োজন আছে (${bn(answered)} জন উত্তর দিয়েছে)`, pct(needYes, answered), "bg-amber-500")),
                 actions,
                 stockForm);
         }
@@ -208,6 +212,7 @@
                     name, category: "জরিপ", images,
                     sellPrice: price, regularPrice: 0, weight: 0, stock: 0,
                     description: $("n-desc").value.trim(),
+                    surveyMessage: $("n-message").value.trim(),
                     isSurvey: true,
                     surveyEndsAt: endsAt,
                     surveyThreshold: threshold,
@@ -263,7 +268,7 @@
                 link ? h("a", { href: link, target: "_blank", class: "inline-block mt-2 underline font-bold text-blue-700", text: "👉 Firebase index তৈরি করুন" }) : null);
         }
 
-        function emptyStats() { return { viewers: 0, interest: 0, order: 0, clicks: 0 }; }
+        function emptyStats() { return { viewers: 0, interest: 0, order: 0, clicks: 0, needHigh: 0, needMedium: 0, needNone: 0 }; }
         // একটি ডকুমেন্ট = একজন ইউনিক ভিজিটর একটি পণ্যের জন্য, তাই সরাসরি গোনা হলেই ইউনিক সংখ্যা পাওয়া যায়
         function buildStats(snap) {
             const agg = {};
@@ -274,6 +279,9 @@
                 if (x.viewed === true) a.viewers++;
                 if (x.interested === true) a.interest++;
                 if (x.orderIntent === true) a.order++;
+                if (x.need === "high") a.needHigh++;
+                if (x.need === "medium") a.needMedium++;
+                if (x.need === "none") a.needNone++;
                 a.clicks += Number(x.clicks) || 0;
             });
             return agg;

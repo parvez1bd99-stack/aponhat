@@ -102,6 +102,11 @@
         <div id="status" class="text-center text-slate-400 py-16">লোড হচ্ছে...</div>
         <h2 class="sr-only">আমাদের সকল পণ্য</h2>
         <section id="grid" aria-label="পণ্য তালিকা" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4"></section>
+        <section id="survey-wrap" class="hidden mt-8">
+            <h2 class="font-bold text-slate-700 text-lg mb-1">🆕 নতুন আসছে, আপনার পছন্দ জানান</h2>
+            <p class="text-xs text-slate-500 mb-3">পণ্যটি পছন্দ হলে জানান। অর্ডার করতে চাইলে মোবাইল নম্বর দিন, স্টকে এলে আমরা জানাব।</p>
+            <div id="survey-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-4"></div>
+        </section>
     </main>
 
     <footer class="max-w-5xl mx-auto px-4 pt-10 pb-6 text-sm text-slate-500">
@@ -158,7 +163,7 @@
         import { db, auth } from "./firebase-config.js";
         import { getProfile, ROLE_HOME, logout } from "./auth-guard.js";
         import { onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
-        import { collection, getDocs, getDoc, doc, addDoc, serverTimestamp }
+        import { collection, getDocs, getDoc, doc, addDoc, setDoc, increment, serverTimestamp }
             from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
 
         const $ = (id) => document.getElementById(id);
@@ -221,7 +226,9 @@
         let method = "home";          // home | shop
         let profile = null;           // লগইন করা ইউজারের প্রোফাইল
         let activeCat = "সব";
-        const cart = new Map();       // পণ্যের id -> পরিমাণ
+        const cart = new Map();
+        let surveys = [];             // চলমান জরিপ পণ্য (দোকানের তালিকায় নেই)
+        let memVid = null;            // ভিজিটর আইডি (localStorage না থাকলেও একই থাকবে)       // পণ্যের id -> পরিমাণ
 
         // ---------- ব্যাগ সংরক্ষণ (শুধু id ও পরিমাণ) ----------
         function loadCart() {
@@ -249,7 +256,10 @@
                 weight: Number(x.weight) || 0,
                 stock: Math.max(0, Math.floor(Number(x.stock) || 0)),
                 description: String(x.description || ""),
-                t: x.createdAt?.seconds || 0
+                t: x.createdAt?.seconds || 0,
+                isSurvey: x.isSurvey === true,
+                surveyEndMs: x.surveyEndsAt?.toMillis?.() ?? 0,
+                surveyMessage: String(x.surveyMessage || "")
             };
         }
 
@@ -257,7 +267,7 @@
         // পণ্যের তালিকা ও ডেলিভারি রুল CACHE_MINUTES মিনিট ব্রাউজারে থাকবে,
         // এর মধ্যে রিলোড দিলে ডাটাবেজ থেকে কোনো রিড হবে না।
         const CACHE_MINUTES = 5;
-        const CACHE_DB = "aponhat_cache", CACHE_STORE = "kv", CACHE_KEY = "shop_data_v2";
+        const CACHE_DB = "aponhat_cache", CACHE_STORE = "kv", CACHE_KEY = "shop_data_v3";
 
         function openCacheDB() {
             return new Promise((resolve, reject) => {
@@ -322,7 +332,9 @@
                         else throw err;
                     }
                 }
-                products = data.products;
+                const allItems = data.products;
+                products = allItems.filter(p => !p.isSurvey);
+                surveys = allItems.filter(p => p.isSurvey && p.surveyEndMs > Date.now());
                 rules = data.rules || [];
                 smallLimit = data.smallLimit || 0;
                 smallFee = data.smallFee || 0;
@@ -333,11 +345,13 @@
                     else if (q > p.stock) cart.set(id, p.stock);
                 }
                 saveCart();
-                $("status").style.display = products.length ? "none" : "block";
-                if (!products.length) $("status").textContent = "এখনো কোনো পণ্য যোগ করা হয়নি।";
+                const hasAny = products.length || surveys.length;
+                $("status").style.display = hasAny ? "none" : "block";
+                if (!hasAny) $("status").textContent = "এখনো কোনো পণ্য যোগ করা হয়নি।";
                 renderCategories();
                 renderGrid();
                 renderBar();
+                renderSurveys();
                 updateProductSchema();
                 openFromHash();
             } catch (e) {
@@ -431,6 +445,168 @@
                         h("button", { class: "w-11 h-12 text-xl font-bold", text: "−", onclick: () => setQty(-1) }), qtyText,
                         h("button", { class: "w-11 h-12 text-xl font-bold", text: "+", onclick: () => setQty(1) })),
                     addBtn));
+        }
+
+        // ---------- জরিপ (নতুন আসছে পণ্য) ----------
+        // জরিপের কোনো ত্রুটি দোকানের বাকি কাজকে প্রভাবিত করবে না।
+        const viewedThisLoad = new Set();
+        const SURVEY_KEY = "aponhat_survey";
+
+        function getVisitorId() {
+            if (memVid) return memVid;
+            try { memVid = localStorage.getItem("aponhat_vid"); } catch (e) { /* সমস্যা নেই */ }
+            if (!memVid) {
+                memVid = (window.crypto && crypto.randomUUID) ? crypto.randomUUID()
+                    : Date.now().toString(36) + Math.random().toString(36).slice(2);
+                try { localStorage.setItem("aponhat_vid", memVid); } catch (e) { /* সমস্যা নেই */ }
+            }
+            return memVid;
+        }
+        function loadSurveyState() {
+            try { return JSON.parse(localStorage.getItem(SURVEY_KEY) || "{}"); } catch (e) { return {}; }
+        }
+        function saveSurveyState(productId, state) {
+            try {
+                const all = loadSurveyState();
+                all[productId] = state;
+                localStorage.setItem(SURVEY_KEY, JSON.stringify(all));
+            } catch (e) { /* সমস্যা নেই */ }
+        }
+        async function trackSurvey(productId, data) {
+            try {
+                const vid = getVisitorId();
+                await setDoc(doc(db, "product_interest", `${productId}_${vid}`),
+                    { productId, visitorId: vid, updatedAt: serverTimestamp(), ...data }, { merge: true });
+                return true;
+            } catch (e) {
+                console.warn("জরিপ সংরক্ষণ হয়নি:", e.code || e.message);
+                return false;
+            }
+        }
+        function markViewed(p) {
+            if (viewedThisLoad.has(p.id)) return;
+            viewedThisLoad.add(p.id);
+            trackSurvey(p.id, { viewed: true });
+        }
+
+        function renderSurveys() {
+            const wrap = $("survey-wrap"), box = $("survey-grid");
+            box.innerHTML = "";
+            wrap.classList.toggle("hidden", !surveys.length);
+            const st = loadSurveyState();
+            surveys.forEach(p => {
+                markViewed(p);
+                box.append(surveyCard(p, st[p.id] || {}));
+            });
+        }
+
+        function surveyCard(p, saved) {
+            const state = { ...saved };
+            const msg = h("p", { class: "text-sm font-bold text-center mt-2 min-h-[1.25rem]" });
+            const setMsg = (t, ok) => {
+                msg.textContent = t;
+                msg.className = "text-sm font-bold text-center mt-2 min-h-[1.25rem] " + (ok ? "text-green-600" : "text-red-600");
+            };
+
+            const likeBtn = h("button", {
+                class: "flex-1 py-3 rounded-xl font-bold bg-pink-50 text-pink-600 disabled:opacity-60",
+                text: state.interested ? "✅ পছন্দ হয়েছে" : "❤️ আমার পছন্দ",
+                onclick: async () => {
+                    likeBtn.disabled = true;
+                    const ok = await trackSurvey(p.id, { interested: true, clicks: increment(1) });
+                    if (ok) {
+                        state.interested = true;
+                        saveSurveyState(p.id, state);
+                        likeBtn.textContent = "✅ পছন্দ হয়েছে";
+                        setMsg("ধন্যবাদ!", true);
+                    } else {
+                        likeBtn.disabled = false;
+                        setMsg("এখন জানানো যাচ্ছে না, আবার চেষ্টা করুন", false);
+                    }
+                }
+            });
+            likeBtn.disabled = !!state.interested;
+
+            const phone = h("input", { inputmode: "tel", maxlength: "20", placeholder: "মোবাইল নম্বর (01XXXXXXXXX)", class: "flex-1 min-w-0 p-3 border rounded-xl" });
+            const sendBtn = h("button", {
+                class: "bg-green-700 text-white px-4 rounded-xl font-bold disabled:opacity-60",
+                text: "পাঠান",
+                onclick: async () => {
+                    const num = phone.value.replace(/[\s-]/g, "");
+                    if (!/^01[3-9]\d{8}$/.test(num)) return setMsg("সঠিক ১১ ডিজিটের মোবাইল নম্বর দিন", false);
+                    sendBtn.disabled = true;
+                    const ok = await trackSurvey(p.id, { interested: true, orderIntent: true, phone: num, clicks: increment(1) });
+                    sendBtn.disabled = false;
+                    if (ok) {
+                        state.interested = true;
+                        state.orderIntent = true;
+                        saveSurveyState(p.id, state);
+                        likeBtn.disabled = true;
+                        likeBtn.textContent = "✅ পছন্দ হয়েছে";
+                        orderBtn.disabled = true;
+                        orderBtn.textContent = "✅ অর্ডার ইচ্ছা জানানো হয়েছে";
+                        phoneBox.classList.add("hidden");
+                        setMsg("ধন্যবাদ! স্টকে এলে আমরা ফোনে জানাব।", true);
+                    } else {
+                        setMsg("এখন জানানো যাচ্ছে না, আবার চেষ্টা করুন", false);
+                    }
+                }
+            });
+            const phoneBox = h("div", { class: "hidden flex gap-2 mt-2" }, phone, sendBtn);
+
+            const orderBtn = h("button", {
+                class: "flex-1 py-3 rounded-xl font-bold bg-green-600 text-white disabled:bg-slate-300",
+                text: state.orderIntent ? "✅ অর্ডার ইচ্ছা জানানো হয়েছে" : "🛒 অর্ডার করতে চাই",
+                onclick: () => phoneBox.classList.toggle("hidden")
+            });
+            orderBtn.disabled = !!state.orderIntent;
+
+            // প্রয়োজন যাচাই: "দরকার আছে কি না" প্রশ্ন ও বার্তা
+            const NEED = [["high", "🔥 খুব দরকার"], ["medium", "🙂 মাঝে মাঝে"], ["none", "🙅 দরকার নেই"]];
+            const needMsg = h("p", { class: "text-xs font-bold text-center mt-2 min-h-[1rem]" });
+            const greet = h("div", { class: "bg-amber-50 text-amber-800 rounded-xl p-3 text-sm mt-3",
+                text: p.surveyMessage || "নতুন এই পণ্যটি কি আপনার প্রয়োজন? একটি উত্তর দিয়ে আমাদের সাহায্য করুন।" });
+            const needBtns = NEED.map(([v, label]) => {
+                const b = h("button", {
+                    class: "flex-1 py-2 rounded-xl border text-xs font-bold bg-white text-slate-700 disabled:opacity-60",
+                    text: label,
+                    onclick: async () => {
+                        needBtns.forEach(x => x.disabled = true);
+                        const ok = await trackSurvey(p.id, { need: v });
+                        if (ok) {
+                            state.need = v;
+                            saveSurveyState(p.id, state);
+                            b.classList.add("bg-green-600", "text-white");
+                            needMsg.textContent = "ধন্যবাদ! আপনার উত্তর জানানো হয়েছে।";
+                            needMsg.className = "text-xs font-bold text-center mt-2 min-h-[1rem] text-green-600";
+                        } else {
+                            needBtns.forEach(x => x.disabled = false);
+                            needMsg.textContent = "এখন জানানো যাচ্ছে না, আবার চেষ্টা করুন";
+                            needMsg.className = "text-xs font-bold text-center mt-2 min-h-[1rem] text-red-600";
+                        }
+                    }
+                });
+                if (state.need) {
+                    b.disabled = true;
+                    if (state.need === v) b.classList.add("bg-green-600", "text-white");
+                }
+                return b;
+            });
+
+            return h("article", { class: "bg-white rounded-3xl shadow-sm p-3 flex flex-col" },
+                h("div", { class: "relative aspect-[4/3] bg-slate-100 rounded-2xl overflow-hidden" },
+                    h("img", { src: p.images[0] || PLACEHOLDER, alt: p.name + " - আপন হাট", loading: "lazy", decoding: "async", class: "w-full h-full object-cover" }),
+                    h("span", { class: "absolute top-2 left-2 bg-blue-600 text-white text-xs font-bold px-2.5 py-1 rounded-full", text: "নতুন আসছে" })),
+                h("h3", { class: "font-bold text-slate-800 text-lg leading-snug mt-3", text: p.name }),
+                h("p", { class: "text-sm text-slate-500", text: `সম্ভাব্য দাম: ${taka(p.sellPrice)}` }),
+                p.description ? h("p", { class: "text-sm text-slate-600 mt-1", text: p.description }) : null,
+                greet,
+                h("div", { class: "flex gap-2 mt-3" }, likeBtn, orderBtn),
+                h("p", { class: "text-xs text-slate-500 mt-3", text: "পণ্যটি কি আপনার প্রয়োজন?" }),
+                h("div", { class: "flex gap-2 mt-1" }, ...needBtns),
+                needMsg,
+                phoneBox,
+                msg);
         }
 
         // ---------- হিসাব ----------
