@@ -254,13 +254,42 @@
             await load();
         }
 
+        function errorBox(err, full = false) {
+            const msg = String(err?.message || err?.code || err);
+            const link = (msg.match(/https:\/\/console\.firebase\.google\.com\S+/) || [])[0];
+            return h("div", { class: "text-xs text-red-600 bg-red-50 rounded-xl p-3 mt-2 break-words" },
+                h("p", { class: "font-bold", text: (full ? "লোড হয়নি: " : "এই জরিপের তথ্য আসেনি: ") + (err?.code || "") }),
+                h("p", { text: msg }),
+                link ? h("a", { href: link, target: "_blank", class: "inline-block mt-2 underline font-bold text-blue-700", text: "👉 Firebase index তৈরি করুন" }) : null);
+        }
+
+        function emptyStats() { return { viewers: 0, interest: 0, order: 0, clicks: 0 }; }
+        // একটি ডকুমেন্ট = একজন ইউনিক ভিজিটর একটি পণ্যের জন্য, তাই সরাসরি গোনা হলেই ইউনিক সংখ্যা পাওয়া যায়
+        function buildStats(snap) {
+            const agg = {};
+            snap.forEach(d => {
+                const x = d.data();
+                if (!x.productId) return;
+                const a = agg[x.productId] || (agg[x.productId] = emptyStats());
+                if (x.viewed === true) a.viewers++;
+                if (x.interested === true) a.interest++;
+                if (x.orderIntent === true) a.order++;
+                a.clicks += Number(x.clicks) || 0;
+            });
+            return agg;
+        }
+
         // ---------- লোড ----------
         async function load() {
             $("state").textContent = "লোড হচ্ছে...";
             $("active").innerHTML = ""; $("ended").innerHTML = "";
             try {
-                const snap = await getDocs(query(collection(db, "products"), where("isSurvey", "==", true)));
-                const items = snap.docs.map(d => {
+                const [pSnap, iSnap] = await Promise.all([
+                    getDocs(collection(db, "products")),
+                    getDocs(collection(db, "product_interest"))
+                ]);
+                const agg = buildStats(iSnap);
+                const items = pSnap.docs.filter(d => d.data().isSurvey === true).map(d => {
                     const x = d.data();
                     return {
                         id: d.id, ...x,
@@ -270,20 +299,24 @@
                         endMs: x.surveyEndsAt?.toMillis?.() ?? 0
                     };
                 });
-                const rows = await Promise.all(items.map(async p => ({ p, s: await stats(p.id) })));
+                const rows = items.map(p => ({ p, s: agg[p.id] || emptyStats(), err: null }));
 
                 let activeCount = 0, endedCount = 0;
-                rows.sort((a, b) => b.p.endMs - a.p.endMs).forEach(({ p, s }) => {
+                rows.sort((a, b) => b.p.endMs - a.p.endMs).forEach(({ p, s, err }) => {
                     const isActive = p.endMs > Date.now();
-                    if (isActive) { activeCount++; $("active").append(card(p, s, false)); }
-                    else { endedCount++; $("ended").append(card(p, s, true)); }
+                    const c = card(p, s, !isActive);
+                    if (err) c.append(errorBox(err));
+                    if (isActive) { activeCount++; $("active").append(c); }
+                    else { endedCount++; $("ended").append(c); }
                 });
                 if (!activeCount) $("active").append(h("p", { class: "text-sm text-slate-400", text: "কোনো চলমান জরিপ নেই।" }));
                 if (!endedCount) $("ended").append(h("p", { class: "text-sm text-slate-400", text: "কোনো শেষ জরিপ নেই।" }));
                 $("state").textContent = items.length ? "" : "এখনো কোনো জরিপ পণ্য তৈরি করা হয়নি।";
             } catch (e) {
                 console.error(e);
-                $("state").textContent = "লোড হয়নি: " + (e.code || e.message);
+                $("state").textContent = "";
+                $("state").className = "bg-white rounded-2xl p-4 text-sm text-red-600 space-y-2";
+                $("state").append(errorBox(e, true));
             }
         }
 
